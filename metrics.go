@@ -67,3 +67,27 @@ func NewProcessed(value int) Metric {
 		Unit:  "reqs",
 	}
 }
+
+type metricUpdate struct {
+	message Message
+	version uint64
+}
+
+func (s *System) publish(message Message) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	s.revision++
+	s.metrics[message.NodeID] = metricUpdate{message: message, version: s.revision}
+}
+
+func (s *System) updates(after uint64) ([]Message, uint64) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	var messages []Message
+	for _, update := range s.metrics {
+		if update.version > after {
+			messages = append(messages, update.message)
+		}
+	}
+	return messages, s.revision
+}

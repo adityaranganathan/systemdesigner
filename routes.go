@@ -3,50 +3,46 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"github.com/gorilla/mux"
-	"github.com/gorilla/websocket"
+	"io"
 	"log"
 	"net/http"
+
+	"github.com/gorilla/mux"
 )
 
-func RegisterRoutes() *mux.Router {
-	systemStore := NewSystemStore()
+func RegisterRoutes(store *SystemStore, development bool) *mux.Router {
 	router := mux.NewRouter()
+	router.HandleFunc("/api/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}).Methods(http.MethodGet)
+	router.HandleFunc("/api/systems", func(w http.ResponseWriter, _ *http.Request) {
+		system, err := store.create()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusCreated, CreateSystemResponse{ID: system.ID})
+	}).Methods(http.MethodPost)
 
-	router.Methods(http.MethodPost).Path("/api/systems").HandlerFunc(getCreateSystemHandler(systemStore))
-	router.Methods(http.MethodGet).Path("/api/systems/{systemID}").HandlerFunc(getSystemHandler(systemStore))
-	router.Methods(http.MethodPut).Path("/api/systems/{systemID}/start").HandlerFunc(getStartSystemHandler(systemStore))
-	router.Methods(http.MethodGet).Path("/api/systems/{systemID}/metrics").HandlerFunc(getSystemMetricsHandler(systemStore))
-
-	router.Methods(http.MethodPost).Path("/api/systems/{systemID}/nodes").HandlerFunc(getCreateNodeHandler(systemStore))
-	router.Methods(http.MethodPatch).Path("/api/systems/{systemID}/nodes/{nodeID}").HandlerFunc(getUpdateNodeHandler(systemStore))
-	router.Methods(http.MethodDelete).Path("/api/systems/{systemID}/nodes").HandlerFunc(getDeleteNodesHandler(systemStore))
-
-	router.Methods(http.MethodPost).Path("/api/systems/{systemID}/edges").HandlerFunc(getCreateEdgeHandler(systemStore))
-	router.Methods(http.MethodDelete).Path("/api/systems/{systemID}/edges").HandlerFunc(getDeleteEdgesHandler(systemStore))
-
+	system := router.PathPrefix("/api/systems/{systemID}").Subrouter()
+	system.HandleFunc("", store.systemHandler(getSystem)).Methods(http.MethodGet)
+	system.HandleFunc("/start", store.systemHandler(func(s *System, _ *http.Request, _ []byte) (int, any) {
+		if err := s.start(store.ctx, store.slots); err != nil {
+			return http.StatusServiceUnavailable, err
+		}
+		return http.StatusOK, nil
+	})).Methods(http.MethodPut)
+	system.HandleFunc("/metrics", store.metricsHandler(development)).Methods(http.MethodGet)
+	system.HandleFunc("/nodes", store.systemHandler(createNode)).Methods(http.MethodPost)
+	system.HandleFunc("/nodes/{nodeID}", store.systemHandler(updateNode)).Methods(http.MethodPatch)
+	system.HandleFunc("/nodes", store.systemHandler(deleteNodes)).Methods(http.MethodDelete)
+	system.HandleFunc("/edges", store.systemHandler(createEdge)).Methods(http.MethodPost)
+	system.HandleFunc("/edges", store.systemHandler(deleteEdges)).Methods(http.MethodDelete)
 	return router
 }
 
 type CreateSystemResponse struct {
 	ID string `json:"id"`
-}
-
-func getCreateSystemHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-
-		system := NewSystem()
-		system = DefaultSystem(system)
-
-		systemStore[system.ID] = system
-
-		writer.WriteHeader(http.StatusCreated)
-		err := json.NewEncoder(writer).Encode(CreateSystemResponse{ID: system.ID})
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
-			return
-		}
-	}
 }
 
 type GetSystemResponse struct {
@@ -72,227 +68,132 @@ type EdgeResponse struct {
 	Target string `json:"target"`
 }
 
-func getSystemHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-
-		vars := mux.Vars(request)
-
-		system, ok := systemStore[vars["systemID"]]
-		if !ok {
-			encodeError(writer, errors.New("system not found"), http.StatusNotFound)
-			return
-		}
-
-		response := GetSystemResponse{
-			ID:    system.ID,
-			Nodes: []NodeResponse{},
-			Edges: []EdgeResponse{},
-		}
-		for _, node := range system.nodeStore {
-			response.Nodes = append(response.Nodes, NodeResponse{
-				ID:       node.GetID(),
-				Position: node.GetPosition(),
-				Data:     DataResponse{Type: node.GetType(), Metrics: node.GetMetrics()},
-			})
-		}
-		for _, edge := range system.edgeStore {
-			response.Edges = append(response.Edges, EdgeResponse{
-				ID:     edge.ID,
-				Source: edge.SourceID,
-				Target: edge.TargetID,
-			})
-		}
-
-		err := json.NewEncoder(writer).Encode(response)
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
-			return
-		}
-	}
-}
-
-func getStartSystemHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-		vars := mux.Vars(request)
-
-		system := systemStore[vars["systemID"]]
-		err := system.Start()
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
-			return
-		}
-
-		writer.WriteHeader(http.StatusOK)
-	}
-}
-
-func getSystemMetricsHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-		var upgrader = websocket.Upgrader{
-			ReadBufferSize:  1024,
-			WriteBufferSize: 1024,
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		}
-
-		vars := mux.Vars(request)
-
-		system, exists := systemStore[vars["systemID"]]
-		if !exists {
-			encodeError(writer, errors.New("system not found"), http.StatusNotFound)
-			return
-		}
-		messages := system.messages
-
-		conn, err := upgrader.Upgrade(writer, request, nil)
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
-			return
-		}
-		defer conn.Close()
-
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				_, _, err := conn.ReadMessage()
-				if err != nil {
-					log.Print("read error: ", err)
-					return
-				}
-			}
-		}()
-
-		for {
-			select {
-			case <-done:
+func (s *SystemStore) systemHandler(handle func(*System, *http.Request, []byte) (int, any)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+			var err error
+			body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+			if err != nil {
+				http.Error(w, "could not read request body", http.StatusBadRequest)
 				return
-			case msg := <-messages:
-
-				msgBytes, err := json.Marshal(msg)
-				if err != nil {
-					log.Print("marshall error: ", err)
-					continue
-				}
-
-				err = conn.WriteMessage(websocket.TextMessage, msgBytes)
-				if err != nil {
-					log.Print("write error: ", err)
-					continue
-				}
 			}
 		}
-	}
-}
-
-type CreateNodeRequest struct {
-	Type string `json:"type"`
-}
-
-func getCreateNodeHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-		vars := mux.Vars(request)
-
-		var body CreateNodeRequest
-		err := json.NewDecoder(request.Body).Decode(&body)
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
+		system := s.acquire(mux.Vars(r)["systemID"])
+		if system == nil {
+			http.Error(w, "system not found", http.StatusNotFound)
 			return
 		}
 
-		system := systemStore[vars["systemID"]]
-		newNode := system.AddNode(body.Type)
-
-		writer.WriteHeader(http.StatusCreated)
-		err = json.NewEncoder(writer).Encode(newNode)
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
+		status, result := func() (int, any) {
+			defer system.mu.Unlock()
+			return handle(system, r, body)
+		}()
+		if err, ok := result.(error); ok {
+			http.Error(w, err.Error(), status)
 			return
 		}
+		writeJSON(w, status, result)
 	}
 }
 
-type UpdateNodeRequest struct {
-	X float64 `json:"x"`
-	Y float64 `json:"y"`
+func getSystem(s *System, _ *http.Request, _ []byte) (int, any) {
+	response := GetSystemResponse{
+		ID:    s.ID,
+		Nodes: make([]NodeResponse, 0, len(s.nodeStore)),
+		Edges: make([]EdgeResponse, 0, len(s.edgeStore)),
+	}
+	for _, node := range s.nodeStore {
+		response.Nodes = append(response.Nodes, nodeResponse(node))
+	}
+	for _, edge := range s.edgeStore {
+		response.Edges = append(response.Edges, edgeResponse(edge))
+	}
+	return http.StatusOK, response
 }
 
-func getUpdateNodeHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-		vars := mux.Vars(request)
-
-		var body UpdateNodeRequest
-		err := json.NewDecoder(request.Body).Decode(&body)
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
-			return
-		}
-
-		system := systemStore[vars["systemID"]]
-		system.nodeStore[vars["nodeID"]].SetPosition(Position{
-			X: int(body.X),
-			Y: int(body.Y),
-		})
-
-		writer.WriteHeader(http.StatusOK)
+func nodeResponse(node Node) NodeResponse {
+	return NodeResponse{
+		ID:       node.GetID(),
+		Position: node.GetPosition(),
+		Data:     DataResponse{Type: node.GetType(), Metrics: node.GetMetrics()},
 	}
 }
 
-func getDeleteNodesHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-		vars := mux.Vars(request)
+func edgeResponse(edge Edge) EdgeResponse {
+	return EdgeResponse{ID: edge.ID, Source: edge.SourceID, Target: edge.TargetID}
+}
 
-		system := systemStore[vars["systemID"]]
-		for _, nodeID := range request.URL.Query()["id"] {
-			log.Printf("deleting system %s node %s", system.ID, nodeID)
-			delete(system.nodeStore, nodeID)
-		}
-
-		writer.WriteHeader(http.StatusOK)
+func createNode(s *System, _ *http.Request, data []byte) (int, any) {
+	var body struct {
+		Type string `json:"type"`
 	}
-}
-
-type CreateConnectionRequest struct {
-	SourceID string `json:"source"`
-	TargetID string `json:"target"`
-}
-
-func getCreateEdgeHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-		vars := mux.Vars(request)
-
-		var body CreateConnectionRequest
-		err := json.NewDecoder(request.Body).Decode(&body)
-		if err != nil {
-			encodeError(writer, err, http.StatusInternalServerError)
-			return
-		}
-
-		system := systemStore[vars["systemID"]]
-
-		system.AddEdge(body.SourceID, body.TargetID)
-
-		writer.WriteHeader(http.StatusCreated)
+	if err := json.Unmarshal(data, &body); err != nil {
+		return http.StatusBadRequest, err
 	}
-}
-
-func getDeleteEdgesHandler(systemStore SystemStore) http.HandlerFunc {
-	return func(writer http.ResponseWriter, request *http.Request) {
-		vars := mux.Vars(request)
-
-		system := systemStore[vars["systemID"]]
-		for _, edgeID := range request.URL.Query()["id"] {
-			log.Printf("deleting system %s edge %s", system.ID, edgeID)
-			delete(system.edgeStore, edgeID)
-		}
-
-		writer.WriteHeader(http.StatusOK)
+	node, err := s.AddNode(body.Type)
+	if err != nil {
+		return http.StatusBadRequest, err
 	}
+	return http.StatusCreated, nodeResponse(node)
 }
 
-func encodeError(writer http.ResponseWriter, err error, code int) {
-	log.Print(err)
+func updateNode(s *System, r *http.Request, data []byte) (int, any) {
+	node := s.nodeStore[mux.Vars(r)["nodeID"]]
+	if node == nil {
+		return http.StatusNotFound, errors.New("node not found")
+	}
+	var body struct {
+		X float64 `json:"x"`
+		Y float64 `json:"y"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return http.StatusBadRequest, err
+	}
+	if body.X < -1e7 || body.X > 1e7 || body.Y < -1e7 || body.Y > 1e7 {
+		return http.StatusBadRequest, errors.New("node position is out of range")
+	}
+	node.SetPosition(Position{X: int(body.X), Y: int(body.Y)})
+	return http.StatusOK, nil
+}
 
-	http.Error(writer, err.Error(), code)
+func deleteNodes(s *System, r *http.Request, _ []byte) (int, any) {
+	for _, id := range r.URL.Query()["id"] {
+		s.DeleteNode(id)
+	}
+	return http.StatusOK, nil
+}
+
+func createEdge(s *System, _ *http.Request, data []byte) (int, any) {
+	var body struct {
+		Source string `json:"source"`
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return http.StatusBadRequest, err
+	}
+	edge, err := s.AddEdge(body.Source, body.Target)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
+	return http.StatusCreated, edgeResponse(edge)
+}
+
+func deleteEdges(s *System, r *http.Request, _ []byte) (int, any) {
+	for _, id := range r.URL.Query()["id"] {
+		delete(s.edgeStore, id)
+	}
+	return http.StatusOK, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	if body == nil {
+		w.WriteHeader(status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		log.Printf("write response: %v", err)
+	}
 }

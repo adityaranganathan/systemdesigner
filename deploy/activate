@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+src=$(realpath "${1:?pass the extracted release directory}")
+release=$(basename "$src")
+root=/opt/systemdesigner
+unit=/etc/systemd/system/systemdesigner.service
+vhost=/etc/nginx/sites-available/default
+backup="$root/backups/$release"
+
+test -x "$src/systemdesigner"
+test -f "$src/web/index.html"
+test -f "$src/systemdesigner.service"
+test -f "$src/systemdesigner.nginx"
+test -f "$unit"
+test -f "$vhost"
+test ! -e "$root/releases/$release"
+
+install -d -m 0755 "$root/releases/$release" "$root/backups"
+install -d -m 0700 "$backup"
+install -m 0755 "$src/systemdesigner" "$root/releases/$release/systemdesigner"
+cp -R "$src/web" "$root/releases/$release/web"
+cp -p "$unit" "$backup/systemdesigner.service"
+cp -p "$vhost" "$backup/nginx.conf"
+readlink "$root/current" > "$backup/previous-release" || true
+systemctl is-enabled systemdesigner > "$backup/service-enabled" || true
+systemctl is-active systemdesigner > "$backup/service-active" || true
+
+if ! id systemdesigner >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --shell /sbin/nologin systemdesigner
+fi
+
+switch_to() {
+    ln -s "$1" "$root/next-$release"
+    mv -Tf "$root/next-$release" "$root/current"
+}
+
+rollback() {
+    trap - ERR
+    printf 'Activation failed. Restoring %s\n' "$backup" >&2
+    set +e
+    install -m 0644 "$backup/systemdesigner.service" "$unit"
+    install -m 0644 "$backup/nginx.conf" "$vhost"
+    previous=$(cat "$backup/previous-release")
+    if [[ -n "$previous" ]]; then
+        switch_to "$previous"
+    else
+        rm -f "$root/current"
+    fi
+    systemctl daemon-reload
+    if grep -qx enabled "$backup/service-enabled"; then
+        systemctl enable systemdesigner
+    else
+        systemctl disable systemdesigner
+    fi
+    if grep -qx active "$backup/service-active"; then
+        systemctl restart systemdesigner
+    else
+        systemctl stop systemdesigner
+    fi
+    nginx -t && systemctl reload nginx
+}
+trap 'rollback; exit 1' ERR
+
+switch_to "releases/$release"
+install -m 0644 "$src/systemdesigner.service" "$unit"
+install -m 0644 "$src/systemdesigner.nginx" "$vhost"
+nginx -t
+systemctl daemon-reload
+systemctl restart systemdesigner
+
+for attempt in {1..10}; do
+    if curl --silent --fail --max-time 2 http://127.0.0.1:5000/api/healthz; then
+        break
+    fi
+    sleep 1
+done
+curl --silent --show-error --fail --max-time 2 http://127.0.0.1:5000/api/healthz
+systemctl enable systemdesigner
+systemctl reload nginx
+curl --silent --show-error --fail --max-time 5 \
+    --resolve system.aditya-r.com:443:127.0.0.1 https://system.aditya-r.com/api/healthz
+trap - ERR
+
+printf 'Activated %s. Saved previous configuration in %s\n' "$release" "$backup"
