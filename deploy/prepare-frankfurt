@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+src=$(realpath "${1:?pass the extracted release directory}")
+release=$(basename "$src")
+root=/opt/systemdesigner
+vhost=/etc/nginx/conf.d/systemdesigner.conf
+acme=/var/lib/systemdesigner/acme
+
+install -d -m 0755 "$root/releases/$release" "$acme/.well-known/acme-challenge"
+install -m 0755 "$src/systemdesigner" "$root/releases/$release/systemdesigner"
+cp -R "$src/web" "$root/releases/$release/"
+ln -sfn "releases/$release" "$root/current"
+install -m 0644 "$src/systemdesigner.service" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now systemdesigner
+curl --silent --fail --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:5000/api/healthz
+
+dnf install -y certbot
+install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+install -m 0755 "$src/reload-nginx" /etc/letsencrypt/renewal-hooks/deploy/10-systemdesigner-nginx
+
+cat > "$vhost" <<'NGINX'
+server {
+    listen 80;
+    server_name system.aditya-r.com www.system.aditya-r.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/systemdesigner/acme;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 404;
+    }
+}
+NGINX
+nginx -t
+systemctl enable --now nginx logrotate.timer

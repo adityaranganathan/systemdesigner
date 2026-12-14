@@ -5,7 +5,7 @@ src=$(realpath "${1:?pass the extracted release directory}")
 release=$(basename "$src")
 root=/opt/systemdesigner
 unit=/etc/systemd/system/systemdesigner.service
-vhost=/etc/nginx/sites-available/default
+vhost=${2:-/etc/nginx/sites-available/default}
 backup="$root/backups/$release"
 
 test -x "$src/systemdesigner"

@@ -13,7 +13,9 @@ Environment=GOMEMLIMIT=112MiB
 Restart=on-failure
 RestartSec=15s
 TimeoutStopSec=15s
+# Use the memory controller on each supported systemd version.
 MemoryLimit=192M
+MemoryMax=192M
 CPUQuota=75%
 LimitNOFILE=2048
 NoNewPrivileges=true

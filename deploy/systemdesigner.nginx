@@ -6,7 +6,14 @@ map $http_upgrade $systemdesigner_connection {
 server {
     listen 80;
     server_name system.aditya-r.com www.system.aditya-r.com;
-    return 301 https://$host$request_uri;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/systemdesigner/acme;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
 }
 
 server {
@@ -15,8 +22,7 @@ server {
 
     ssl_certificate /etc/letsencrypt/live/system.aditya-r.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/system.aditya-r.com/privkey.pem;
-    include /etc/letsencrypt/options-ssl-nginx.conf;
-    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
 
     root /opt/systemdesigner/current/web;
     index index.html;
